@@ -581,10 +581,27 @@ def mlx_generate(
     prefix_hit_length = 0
     matched_index: int | None = None
     is_exact_hit = False
+    
+    # Structured cache separation: semantic boundaries
+    # Calculate cache boundaries from prompt structure
+    system_len = system_prompt_token_count(task, tokenizer)
+    context_len = 0  # Context files (MEMORY.md, AGENTS.md, etc) - TODO: calculate from task
+    
     if kv_prefix_cache is None:
         caches = make_kv_cache(model=model)
         prompt_tokens = all_prompt_tokens
+    elif task.use_structured_cache and kv_prefix_cache.system_cache is not None:
+        # Use structured cache separation
+        caches, prompt_tokens, hit_rate = kv_prefix_cache.get_structured_cache(
+            model, all_prompt_tokens, system_len, context_len, media_regions=media_regions
+        )
+        prefix_hit_length = len(all_prompt_tokens) - len(prompt_tokens)
+        if prefix_hit_length > 0:
+            logger.info(
+                f"Structured cache hit: {prefix_hit_length}/{len(all_prompt_tokens)} tokens cached ({hit_rate:.1f}%)"
+            )
     else:
+        # Use traditional token-level prefix cache
         caches, prompt_tokens, matched_index, is_exact_hit = (
             kv_prefix_cache.get_kv_cache(
                 model, all_prompt_tokens, media_regions=media_regions
@@ -674,6 +691,26 @@ def mlx_generate(
                 distributed_prompt_progress_callback,
             )
     cache_snapshots: list[CacheSnapshot] | None = ssm_snapshots_list or None
+    
+    # Save structured caches after first prefill
+    if kv_prefix_cache is not None and task.use_structured_cache:
+        if kv_prefix_cache.system_cache is None and system_len > 0:
+            # First turn - save system cache
+            system_cache = make_kv_cache(model)
+            for i, (src, dst) in enumerate(zip(caches, system_cache)):
+                if hasattr(dst, 'keys') and hasattr(src, 'keys'):
+                    # Extract system portion from cache
+                    if src.keys is not None and src.keys.shape[2] >= system_len:
+                        dst.keys = _detached_copy(src.keys[:, :, :system_len, :])
+                        dst.values = _detached_copy(src.values[:, :, :system_len, :])
+                        dst.offset = system_len
+                        if hasattr(src, '_idx'):
+                            dst._idx = min(src._idx, system_len)
+            kv_prefix_cache.set_system_cache(all_prompt_tokens[:system_len], system_cache)
+            logger.info(f"System cache saved: {system_len} tokens")
+        
+        # Context cache - save after system portion (TODO: calculate context_len properly)
+        # For now, context is part of the conversation - will optimize in next iteration
 
     if kv_prefix_cache is not None and matched_index is not None and is_exact_hit:
         prefill_tps = kv_prefix_cache.prefill_tps[matched_index]

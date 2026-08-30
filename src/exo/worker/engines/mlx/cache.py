@@ -239,6 +239,15 @@ class KVPrefixCache:
         self.prefill_tps: list[float] = []
         self._access_counter: int = 0
         self._group = group
+        
+        # Structured cache separation: semantic boundaries
+        # Cache 0: System prompt (permanent)
+        # Cache 1: Context files (session-scoped)
+        # Cache 2+: Conversation turns (incremental)
+        self.system_cache: KVCacheType | None = None
+        self.system_tokens: mx.array | None = None
+        self.context_cache: KVCacheType | None = None
+        self.context_tokens: mx.array | None = None
 
     def clear(self):
         """Clear all cached prompts and caches."""
@@ -248,6 +257,108 @@ class KVPrefixCache:
         self._media_regions.clear()
         self._last_used.clear()
         self.prefill_tps.clear()
+        # Keep structured caches - they persist across turns
+        # self.system_cache and self.context_cache remain
+
+    def set_system_cache(
+        self,
+        tokens: mx.array,
+        cache: KVCacheType,
+    ):
+        """Set the permanent system prompt cache."""
+        self.system_tokens = tokens
+        self.system_cache = deepcopy(cache)
+        logger.info(f"System cache set: {len(tokens)} tokens (permanent)")
+
+    def set_context_cache(
+        self,
+        tokens: mx.array,
+        cache: KVCacheType,
+    ):
+        """Set the session-scoped context cache (MEMORY.md, AGENTS.md, etc)."""
+        self.context_tokens = tokens
+        self.context_cache = deepcopy(cache)
+        logger.info(f"Context cache set: {len(tokens)} tokens (session-scoped)")
+
+    def get_structured_cache(
+        self,
+        model: Model,
+        prompt_tokens: mx.array,
+        system_len: int,
+        context_len: int,
+        media_regions: list["MediaRegion"] | None = None,
+    ) -> tuple[KVCacheType, mx.array, bool]:
+        """Get KV cache using semantic boundaries.
+        
+        Args:
+            model: The model
+            prompt_tokens: Full prompt tokens
+            system_len: Token count of system prompt portion
+            context_len: Token count of context files portion (after system)
+            media_regions: Optional media regions for validation
+            
+        Returns:
+            Tuple of (cache, remaining_tokens, hit_rate) where:
+            - cache: KV cache with system+context already prefilled
+            - remaining_tokens: conversation tokens that need prefilling
+            - hit_rate: percentage of prompt that was cached
+        """
+        total_len = len(prompt_tokens)
+        conv_start = system_len + context_len
+        conv_len = total_len - conv_start
+        
+        # Build fresh cache
+        cache = make_kv_cache(model)
+        cached_len = 0
+        
+        # Layer 1: System cache (permanent)
+        if self.system_cache is not None and system_len > 0:
+            if self.system_tokens is not None and len(self.system_tokens) == system_len:
+                # Exact system match - copy system cache
+                for i, (src, dst) in enumerate(zip(self.system_cache, cache)):
+                    if hasattr(dst, 'keys') and hasattr(src, 'keys'):
+                        dst.keys = _detached_copy(src.keys)
+                        dst.values = _detached_copy(src.values)
+                        dst.offset = src.offset
+                        if hasattr(src, '_idx'):
+                            dst._idx = src._idx
+                cached_len = system_len
+                logger.info(f"System cache hit: {system_len} tokens")
+        
+        # Layer 2: Context cache (session-scoped)
+        if self.context_cache is not None and context_len > 0:
+            if self.context_tokens is not None and len(self.context_tokens) == context_len:
+                # Exact context match - merge context cache
+                for i, (src, dst) in enumerate(zip(self.context_cache, cache)):
+                    if hasattr(dst, 'keys') and hasattr(src, 'keys'):
+                        # Append context KV after system KV
+                        sys_keys = dst.keys
+                        ctx_keys = _detached_copy(src.keys)
+                        if sys_keys is not None:
+                            dst.keys = mx.concatenate([sys_keys, ctx_keys], axis=2)
+                        else:
+                            dst.keys = ctx_keys
+                        
+                        sys_vals = dst.values
+                        ctx_vals = _detached_copy(src.values)
+                        if sys_vals is not None:
+                            dst.values = mx.concatenate([sys_vals, ctx_vals], axis=2)
+                        else:
+                            dst.values = ctx_vals
+                        
+                        dst.offset = cached_len + context_len
+                        if hasattr(src, '_idx'):
+                            dst._idx = cached_len + context_len
+                cached_len += context_len
+                logger.info(f"Context cache hit: {context_len} tokens")
+        
+        # Remaining tokens need prefilling
+        remaining = prompt_tokens[cached_len:] if cached_len < total_len else mx.array([], dtype=prompt_tokens.dtype)
+        hit_rate = (cached_len / total_len * 100) if total_len > 0 else 0
+        
+        logger.info(f"Structured cache: {cached_len}/{total_len} tokens cached ({hit_rate:.1f}%)")
+        
+        return cache, remaining, hit_rate
 
     def add_kv_cache(
         self,
