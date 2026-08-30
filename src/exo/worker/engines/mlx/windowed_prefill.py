@@ -3,8 +3,7 @@
 
 Problem
 -------
-At one-shot prefill `RotatingKVCache._update_concat` returns the whole sequence
-(S == L), and the layer then builds a dense `(L, L)` causal+window mask and runs
+At one-shot prefill the layer builds a dense `(L, L)` causal+window mask and runs
 a full `L x L` SDPA -- even though `sliding_window` is 128. Almost every score is
 computed and then masked away, so a sliding-window model pays quadratic cost.
 
@@ -46,21 +45,17 @@ def blocked_window_attention(
     kv_start: int,
     sinks: Optional[mx.array],
     n_local: int,
-    pooled_mask: Optional[mx.array] = None,
     block: int = DEFAULT_BLOCK,
 ) -> mx.array:
     """Blocked sliding-window attention.
 
     q         (B, H, L, D), queries at absolute positions `q_start + [0, L)`
-    kv        (B, Hkv, n_local + P, D); local segment first, pooled segment after
+    kv        (B, Hkv, n_local, D); local segment only
     kv_start  absolute position of `kv[..., 0, :]`
-    pooled_mask  (L, P) validity of the pooled segment per query, or None
     """
     from mlx_lm.models.base import scaled_dot_product_attention
 
     L = q.shape[2]
-    n_pooled = kv.shape[2] - n_local
-    pooled = kv[:, :, n_local:, :] if n_pooled > 0 else None
 
     outs = []
     for i in range(0, L, block):
@@ -79,22 +74,6 @@ def blocked_window_attention(
         m = (ka <= qa) & (ka > qa - window)
 
         k_blk = kv[:, :, lo:hi, :]
-        if pooled is not None:
-            k_blk = mx.concatenate([k_blk, pooled], axis=2)
-            pm = (
-                pooled_mask[..., i:j, :]
-                if pooled_mask is not None
-                else mx.ones((j - i, n_pooled), dtype=mx.bool_)
-            )
-            # `make_mask` can return a batched (B, L, P) mask while the band mask
-            # is (L, K). Lift whichever is lower-rank instead of assuming either:
-            # mismatched ranks throw, and it only surfaces once the pooled cache
-            # is non-empty, i.e. on long prompts.
-            while pm.ndim > m.ndim:
-                m = m[None]
-            while m.ndim > pm.ndim:
-                pm = pm[None]
-            m = mx.concatenate([m, pm], axis=-1)
 
         outs.append(
             scaled_dot_product_attention(
@@ -111,34 +90,8 @@ def blocked_window_attention(
     return mx.concatenate(outs, axis=2)
 
 
-def _project_q_kv(self, x, offset):
-    B, L, _ = x.shape
-    q = self.wq_b(self.q_norm(self.wq_a(x)))
-    q = q.reshape(B, L, self.n_heads, self.head_dim)
-    q = mx.fast.rms_norm(q, None, self.config.rms_norm_eps)
-    q = q.transpose(0, 2, 1, 3)
-    q = self.rope(q, offset)
-
-    kv = self.kv_norm(self.wkv(x)).reshape(B, 1, L, self.head_dim)
-    kv = self.rope(kv, offset)
-    return q, kv
-
-
-def _project_out(self, out, offset, L):
-    B = out.shape[0]
-    out = self.rope(out, offset, inverse=True)
-    out = out.reshape(B, self.o_groups, -1, L, self.head_dim)
-    out = out.transpose(0, 1, 3, 2, 4).flatten(-2)
-    out = self.wo_a(out)
-    out = out.transpose(0, 2, 1, 3).flatten(-2)
-    out = self.wo_b(out)
-    if self.sharding_group is not None:
-        out = mx.distributed.all_sum(out, group=self.sharding_group)
-    return out
-
-
 def apply(block: int = DEFAULT_BLOCK, min_len: int = MIN_PREFILL_LEN) -> bool:
-    """Patch LocalAttention / CompressedAttention with the blocked prefill path."""
+    """Patch V4Attention with the blocked prefill path for rltakashige fork."""
     global _PATCHED
     if _PATCHED:
         return False
@@ -146,69 +99,93 @@ def apply(block: int = DEFAULT_BLOCK, min_len: int = MIN_PREFILL_LEN) -> bool:
     import mlx_lm.models.deepseek_v4 as dsv4
     from mlx_lm.models.base import scaled_dot_product_attention
 
-    local_orig = dsv4.LocalAttention.__call__
-    comp_orig = dsv4.CompressedAttention.__call__
+    # The rltakashige fork uses a unified V4Attention class, not separate
+    # LocalAttention/CompressedAttention classes like ashhart's reference.
+    v4_orig = dsv4.V4Attention.__call__
 
-    def local_call(self, x, mask=None, cache=None):
-        B, L, _ = x.shape
-        if L < min_len:
-            return local_orig(self, x, mask=mask, cache=cache)
+    def v4_call(self, x, cache=None):
+        B, S, _ = x.shape
+        
+        # Skip blocking for short sequences or decode (S=1)
+        if S < min_len or S == 1:
+            return v4_orig(self, x, cache=cache)
 
-        offset = int(cache.offset) if cache is not None else 0
-        q, kv = _project_q_kv(self, x, offset)
-        if cache is not None:
-            kv, _ = cache.update_and_fetch(kv, mx.zeros((B, 1, L, 0)))
+        # For prefill with long context, use blocked attention
+        # We need to intercept after q/kv projection but before SDPA
+        
+        # Get cache offset
+        v4_cache = cache if hasattr(cache, 'local') else None
+        win_cache = v4_cache.local if v4_cache is not None else cache
+        offset = int(win_cache.offset) if win_cache is not None else 0
 
+        # Re-implement the forward pass with blocked attention
+        rd = self.rope_head_dim
+
+        # Fused: wqkv_a matmul + slice + 2 RMSNorms
+        wqkv = self.wqkv_a
+        if hasattr(wqkv, 'mode') and wqkv.mode == "mxfp4":
+            from mlx_lm.models.deepseek_v4 import _attn_wqkv_quant_split_norm
+            qr, kv = _attn_wqkv_quant_split_norm(
+                x, wqkv.weight, wqkv.scales, wqkv.group_size, wqkv.bits,
+                self.q_norm.weight, self.kv_norm.weight,
+                self.q_lora_rank, self.eps,
+            )
+        else:
+            from mlx_lm.models.deepseek_v4 import _attn_qkv_split_norm
+            qkv_a = wqkv(x)
+            qr, kv = _attn_qkv_split_norm(
+                qkv_a, self.q_norm.weight, self.kv_norm.weight,
+                self.q_lora_rank, self.eps,
+            )
+
+        # Fused: wq_b matmul + reshape/transpose + per-head RMSNorm
+        wqb = self.wq_b
+        if hasattr(wqb, 'mode') and wqb.mode == "mxfp4":
+            from mlx_lm.models.deepseek_v4 import _attn_q_proj_quant_norm
+            q = _attn_q_proj_quant_norm(
+                qr, wqb.weight, wqb.scales, wqb.group_size, wqb.bits,
+                self.n_heads, self.head_dim, self.eps,
+            )
+        else:
+            from mlx_lm.models.deepseek_v4 import _attn_q_proj_norm
+            q = _attn_q_proj_norm(wqb(qr), self.n_heads, self.head_dim, self.eps)
+
+        # Fused: partial-RoPE on q + kv
+        from mlx_lm.models.deepseek_v4 import _attn_qkv_partial_rope
+        q, kv = _attn_qkv_partial_rope(q, kv, offset, rd, self.rope.freqs)
+
+        # Get KV from cache
+        k = kv[:, None, :, :]
+        if win_cache is not None:
+            k_ret, _ = win_cache.update_and_fetch(k, k)
+            window_kv = k_ret.squeeze(1)
+        else:
+            window_kv = kv
+
+        # Apply blocked window attention
+        n_local = window_kv.shape[1]
         out = blocked_window_attention(
             q,
-            kv,
+            window_kv,
             scale=self.scale,
-            window=self.config.sliding_window,
+            window=self.window,
             q_start=offset,
-            kv_start=offset + L - kv.shape[2],
-            sinks=self.attn_sink.astype(q.dtype),
-            n_local=kv.shape[2],
-            block=block,
-        )
-        return _project_out(self, out, offset, L)
-
-    def compressed_call(self, x, mask=None, cache=None):
-        B, L, _ = x.shape
-        if L < min_len:
-            return comp_orig(self, x, mask=mask, cache=cache)
-
-        local_cache = cache[0] if cache is not None else None
-        pool_cache = cache[1] if cache is not None else None
-        offset = int(local_cache.offset) if local_cache is not None else 0
-
-        q, kv = _project_q_kv(self, x, offset)
-        if local_cache is not None:
-            kv, _ = local_cache.update_and_fetch(kv, mx.zeros((B, 1, L, 0)))
-        n_local = kv.shape[2]
-        kv_start = offset + L - n_local
-
-        pooled = self.compressor(x, pool_cache, offset)
-        pooled_mask = None
-        if pooled.shape[1] > 0:
-            if pool_cache is not None:
-                pooled_mask = pool_cache.make_mask(L, offset)
-            kv = mx.concatenate([kv, pooled[:, None]], axis=2)
-
-        out = blocked_window_attention(
-            q,
-            kv,
-            scale=self.scale,
-            window=self.config.sliding_window,
-            q_start=offset,
-            kv_start=kv_start,
-            sinks=self.attn_sink.astype(q.dtype),
+            kv_start=offset + S - n_local,
+            sinks=self._sink_for(q.dtype),
             n_local=n_local,
-            pooled_mask=pooled_mask,
             block=block,
         )
-        return _project_out(self, out, offset, L)
 
-    dsv4.LocalAttention.__call__ = local_call
-    dsv4.CompressedAttention.__call__ = compressed_call
+        # Fused: inverse-RoPE + transpose/flatten
+        from mlx_lm.models.deepseek_v4 import _attn_inv_rope_flatten
+        o = _attn_inv_rope_flatten(
+            o, offset, rd, self.rope.freqs, self.n_heads * self.head_dim
+        )
+
+        # Output projection
+        o = self._grouped_output_projection(o)
+        return o
+
+    dsv4.V4Attention.__call__ = v4_call
     _PATCHED = True
     return True
