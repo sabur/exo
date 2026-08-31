@@ -582,23 +582,35 @@ def mlx_generate(
     matched_index: int | None = None
     is_exact_hit = False
     
-    # Structured cache separation: semantic boundaries
-    # Calculate cache boundaries from prompt structure
+    # Structured cache separation: semantic boundaries with content hashes
+    # Calculate segment boundaries from prompt structure
+    # Format: [(segment_id, start_token, end_token, content_hash), ...]
+    segment_boundaries: list[tuple[str, int, int, str]] = []
+    
+    # Segment 1: System prompt
     system_len = system_prompt_token_count(task, tokenizer)
-    context_len = 0  # Context files (MEMORY.md, AGENTS.md, etc) - TODO: calculate from task
+    if system_len > 0:
+        system_hash = hashlib.sha256(str(task.instructions).encode()).hexdigest() if task.instructions else "empty"
+        segment_boundaries.append(("system", 0, system_len, system_hash))
+    
+    # Segment 2+: Context and conversation (TODO: add proper boundary detection)
+    # For now, treat everything after system as one segment
+    if len(all_prompt_tokens) > system_len:
+        conv_hash = hashlib.sha256(str([m.content for m in task.input]).encode()).hexdigest()
+        segment_boundaries.append(("context_conv", system_len, len(all_prompt_tokens), conv_hash))
     
     if kv_prefix_cache is None:
         caches = make_kv_cache(model=model)
         prompt_tokens = all_prompt_tokens
-    elif task.use_structured_cache and kv_prefix_cache.system_cache is not None:
-        # Use structured cache separation
-        caches, prompt_tokens, hit_rate = kv_prefix_cache.get_structured_cache(
-            model, all_prompt_tokens, system_len, context_len, media_regions=media_regions
+    elif task.use_structured_cache and kv_prefix_cache.segmented_caches:
+        # Use segmented cache with change detection
+        caches, prompt_tokens, hit_rate = kv_prefix_cache.get_segmented_cache(
+            model, all_prompt_tokens, segment_boundaries, media_regions=media_regions
         )
         prefix_hit_length = len(all_prompt_tokens) - len(prompt_tokens)
         if prefix_hit_length > 0:
             logger.info(
-                f"Structured cache hit: {prefix_hit_length}/{len(all_prompt_tokens)} tokens cached ({hit_rate:.1f}%)"
+                f"Segmented cache hit: {prefix_hit_length}/{len(all_prompt_tokens)} tokens cached ({hit_rate:.1f}%)"
             )
     else:
         # Use traditional token-level prefix cache
@@ -692,25 +704,31 @@ def mlx_generate(
             )
     cache_snapshots: list[CacheSnapshot] | None = ssm_snapshots_list or None
     
-    # Save structured caches after first prefill
+    # Save segmented caches after first prefill
     if kv_prefix_cache is not None and task.use_structured_cache:
-        if kv_prefix_cache.system_cache is None and system_len > 0:
-            # First turn - save system cache
-            system_cache = make_kv_cache(model)
-            for i, (src, dst) in enumerate(zip(caches, system_cache)):
-                if hasattr(dst, 'keys') and hasattr(src, 'keys'):
-                    # Extract system portion from cache
-                    if src.keys is not None and src.keys.shape[2] >= system_len:
-                        dst.keys = _detached_copy(src.keys[:, :, :system_len, :])
-                        dst.values = _detached_copy(src.values[:, :, :system_len, :])
-                        dst.offset = system_len
-                        if hasattr(src, '_idx'):
-                            dst._idx = min(src._idx, system_len)
-            kv_prefix_cache.set_system_cache(all_prompt_tokens[:system_len], system_cache)
-            logger.info(f"System cache saved: {system_len} tokens")
-        
-        # Context cache - save after system portion (TODO: calculate context_len properly)
-        # For now, context is part of the conversation - will optimize in next iteration
+        for segment_id, start, end, content_hash in segment_boundaries:
+            if segment_id not in kv_prefix_cache.segmented_caches:
+                # First time seeing this segment - save its cache
+                segment_len = end - start
+                segment_cache = make_kv_cache(model)
+                
+                # Extract this segment's portion from the full cache
+                for i, (src, dst) in enumerate(zip(caches, segment_cache)):
+                    if hasattr(dst, 'keys') and hasattr(src, 'keys'):
+                        if src.keys is not None and src.keys.shape[2] >= end:
+                            dst.keys = _detached_copy(src.keys[:, :, start:end, :])
+                            dst.values = _detached_copy(src.values[:, :, start:end, :])
+                            dst.offset = segment_len
+                            if hasattr(src, '_idx'):
+                                dst._idx = min(src._idx, end) - start
+                
+                kv_prefix_cache.set_segment_cache(
+                    segment_id, 
+                    all_prompt_tokens[start:end], 
+                    segment_cache, 
+                    content_hash
+                )
+                logger.info(f"Segment '{segment_id}' cache saved: {segment_len} tokens")
 
     if kv_prefix_cache is not None and matched_index is not None and is_exact_hit:
         prefill_tps = kv_prefix_cache.prefill_tps[matched_index]

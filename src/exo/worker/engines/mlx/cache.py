@@ -241,13 +241,9 @@ class KVPrefixCache:
         self._group = group
         
         # Structured cache separation: semantic boundaries
-        # Cache 0: System prompt (permanent)
-        # Cache 1: Context files (session-scoped)
-        # Cache 2+: Conversation turns (incremental)
-        self.system_cache: KVCacheType | None = None
-        self.system_tokens: mx.array | None = None
-        self.context_cache: KVCacheType | None = None
-        self.context_tokens: mx.array | None = None
+        # Each segment is cached independently with a hash for change detection
+        # Segments: [system, context, conversation...]
+        self.segmented_caches: dict[str, tuple[mx.array, KVCacheType, str]] = {}  # segment_id -> (tokens, cache, content_hash)
 
     def clear(self):
         """Clear all cached prompts and caches."""
@@ -257,106 +253,88 @@ class KVPrefixCache:
         self._media_regions.clear()
         self._last_used.clear()
         self.prefill_tps.clear()
-        # Keep structured caches - they persist across turns
-        # self.system_cache and self.context_cache remain
+        # Keep segmented caches - they persist across turns unless invalidated
 
-    def set_system_cache(
+    def set_segment_cache(
         self,
+        segment_id: str,
         tokens: mx.array,
         cache: KVCacheType,
+        content_hash: str,
     ):
-        """Set the permanent system prompt cache."""
-        self.system_tokens = tokens
-        self.system_cache = deepcopy(cache)
-        logger.info(f"System cache set: {len(tokens)} tokens (permanent)")
+        """Set a segmented cache with content hash for change detection."""
+        self.segmented_caches[segment_id] = (tokens, deepcopy(cache), content_hash)
+        logger.info(f"Segment cache '{segment_id}' set: {len(tokens)} tokens, hash={content_hash[:8]}")
 
-    def set_context_cache(
-        self,
-        tokens: mx.array,
-        cache: KVCacheType,
-    ):
-        """Set the session-scoped context cache (MEMORY.md, AGENTS.md, etc)."""
-        self.context_tokens = tokens
-        self.context_cache = deepcopy(cache)
-        logger.info(f"Context cache set: {len(tokens)} tokens (session-scoped)")
-
-    def get_structured_cache(
+    def get_segmented_cache(
         self,
         model: Model,
         prompt_tokens: mx.array,
-        system_len: int,
-        context_len: int,
+        segment_boundaries: list[tuple[str, int, int, str]],  # (segment_id, start, end, content_hash)
         media_regions: list["MediaRegion"] | None = None,
-    ) -> tuple[KVCacheType, mx.array, bool]:
-        """Get KV cache using semantic boundaries.
+    ) -> tuple[KVCacheType, mx.array, float]:
+        """Get KV cache using semantic boundaries with change detection.
         
         Args:
             model: The model
             prompt_tokens: Full prompt tokens
-            system_len: Token count of system prompt portion
-            context_len: Token count of context files portion (after system)
+            segment_boundaries: List of (segment_id, start_token, end_token, content_hash)
             media_regions: Optional media regions for validation
             
         Returns:
             Tuple of (cache, remaining_tokens, hit_rate) where:
-            - cache: KV cache with system+context already prefilled
-            - remaining_tokens: conversation tokens that need prefilling
+            - cache: KV cache with matching segments already prefilled
+            - remaining_tokens: tokens that need prefilling (changed segments)
             - hit_rate: percentage of prompt that was cached
         """
         total_len = len(prompt_tokens)
-        conv_start = system_len + context_len
-        conv_len = total_len - conv_start
-        
-        # Build fresh cache
         cache = make_kv_cache(model)
         cached_len = 0
         
-        # Layer 1: System cache (permanent)
-        if self.system_cache is not None and system_len > 0:
-            if self.system_tokens is not None and len(self.system_tokens) == system_len:
-                # Exact system match - copy system cache
-                for i, (src, dst) in enumerate(zip(self.system_cache, cache)):
-                    if hasattr(dst, 'keys') and hasattr(src, 'keys'):
-                        dst.keys = _detached_copy(src.keys)
-                        dst.values = _detached_copy(src.values)
-                        dst.offset = src.offset
-                        if hasattr(src, '_idx'):
-                            dst._idx = src._idx
-                cached_len = system_len
-                logger.info(f"System cache hit: {system_len} tokens")
-        
-        # Layer 2: Context cache (session-scoped)
-        if self.context_cache is not None and context_len > 0:
-            if self.context_tokens is not None and len(self.context_tokens) == context_len:
-                # Exact context match - merge context cache
-                for i, (src, dst) in enumerate(zip(self.context_cache, cache)):
-                    if hasattr(dst, 'keys') and hasattr(src, 'keys'):
-                        # Append context KV after system KV
-                        sys_keys = dst.keys
-                        ctx_keys = _detached_copy(src.keys)
-                        if sys_keys is not None:
-                            dst.keys = mx.concatenate([sys_keys, ctx_keys], axis=2)
-                        else:
-                            dst.keys = ctx_keys
-                        
-                        sys_vals = dst.values
-                        ctx_vals = _detached_copy(src.values)
-                        if sys_vals is not None:
-                            dst.values = mx.concatenate([sys_vals, ctx_vals], axis=2)
-                        else:
-                            dst.values = ctx_vals
-                        
-                        dst.offset = cached_len + context_len
-                        if hasattr(src, '_idx'):
-                            dst._idx = cached_len + context_len
-                cached_len += context_len
-                logger.info(f"Context cache hit: {context_len} tokens")
+        # Process each segment independently
+        for segment_id, start, end, content_hash in segment_boundaries:
+            segment_len = end - start
+            if segment_len <= 0:
+                continue
+            
+            # Check if we have a cached version with matching hash
+            if segment_id in self.segmented_caches:
+                cached_tokens, cached_cache, cached_hash = self.segmented_caches[segment_id]
+                
+                if cached_hash == content_hash and len(cached_tokens) == segment_len:
+                    # Hash match - reuse this segment's cache
+                    logger.info(f"Segment '{segment_id}' cache hit: {segment_len} tokens")
+                    
+                    # Merge this segment's KV into the working cache
+                    for i, (src, dst) in enumerate(zip(cached_cache, cache)):
+                        if hasattr(dst, 'keys') and hasattr(src, 'keys'):
+                            src_keys = src.keys
+                            src_vals = src.values
+                            
+                            if src_keys is not None and src_keys.shape[2] == segment_len:
+                                if dst.keys is None:
+                                    dst.keys = _detached_copy(src_keys)
+                                    dst.values = _detached_copy(src_vals)
+                                else:
+                                    # Append to existing cache
+                                    dst.keys = mx.concatenate([dst.keys, _detached_copy(src_keys)], axis=2)
+                                    dst.values = mx.concatenate([dst.values, _detached_copy(src_vals)], axis=2)
+                                
+                                dst.offset = cached_len + segment_len
+                                if hasattr(src, '_idx'):
+                                    dst._idx = cached_len + segment_len
+                    
+                    cached_len += segment_len
+                    continue
+            
+            # No cache hit - this segment needs prefilling
+            logger.info(f"Segment '{segment_id}' cache miss: {segment_len} tokens (hash changed or new)")
         
         # Remaining tokens need prefilling
         remaining = prompt_tokens[cached_len:] if cached_len < total_len else mx.array([], dtype=prompt_tokens.dtype)
         hit_rate = (cached_len / total_len * 100) if total_len > 0 else 0
         
-        logger.info(f"Structured cache: {cached_len}/{total_len} tokens cached ({hit_rate:.1f}%)")
+        logger.info(f"Segmented cache: {cached_len}/{total_len} tokens cached ({hit_rate:.1f}%)")
         
         return cache, remaining, hit_rate
 
