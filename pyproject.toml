@@ -89,7 +89,7 @@ mlx-cuda-13 = [
   { url = "https://github.com/rltakashige/mlx-jaccl-fix-small-recv/releases/download/mlx_cuda/mlx_cuda_13-0.32.0-py3-none-manylinux_2_35_aarch64.whl", marker = "sys_platform == 'linux' and platform_machine == 'aarch64'" },
   { url = "https://github.com/rltakashige/mlx-jaccl-fix-small-recv/releases/download/mlx_cuda/mlx_cuda_13-0.32.0-py3-none-manylinux_2_35_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine != 'aarch64'" },
 ]
-mlx-lm = { git = "https://github.com/sabur/mlx-lm", branch = "v4-prefill-adaptive-clear" }
+mlx-lm = { git = "https://github.com/sabur/mlx-lm", branch = "ink/cache-opt-next" }
 mlx-vlm = { git = "https://github.com/sabur/mlx-vlm", branch = "ink/glm5-next-support" }
 mflux = { git = "https://github.com/evanev7/mflux", branch = "exo2" }
 torch = [

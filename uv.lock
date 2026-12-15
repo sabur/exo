@@ -545,7 +545,7 @@ requires-dist = [
     { name = "mlx-cuda-12", marker = "platform_machine != 'aarch64' and sys_platform == 'linux' and extra == 'mlx-cuda12'", url = "https://github.com/rltakashige/mlx-jaccl-fix-small-recv/releases/download/mlx_cuda/mlx_cuda_12-0.32.0-py3-none-manylinux_2_35_x86_64.whl" },
     { name = "mlx-cuda-13", marker = "platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'mlx-cuda13'", url = "https://github.com/rltakashige/mlx-jaccl-fix-small-recv/releases/download/mlx_cuda/mlx_cuda_13-0.32.0-py3-none-manylinux_2_35_aarch64.whl" },
     { name = "mlx-cuda-13", marker = "platform_machine != 'aarch64' and sys_platform == 'linux' and extra == 'mlx-cuda13'", url = "https://github.com/rltakashige/mlx-jaccl-fix-small-recv/releases/download/mlx_cuda/mlx_cuda_13-0.32.0-py3-none-manylinux_2_35_x86_64.whl" },
-    { name = "mlx-lm", marker = "extra == 'mlx'", git = "https://github.com/sabur/mlx-lm?branch=v4-prefill-adaptive-clear" },
+    { name = "mlx-lm", marker = "extra == 'mlx'", git = "https://github.com/sabur/mlx-lm?branch=ink%2Fcache-opt-next" },
     { name = "mlx-vlm", marker = "extra == 'mlx'", git = "https://github.com/sabur/mlx-vlm?branch=ink%2Fglm5-next-support" },
     { name = "msgspec", specifier = ">=0.19.0" },
     { name = "nanobind", marker = "extra == 'build'" },
@@ -1489,7 +1489,7 @@ requires-dist = [
 [[package]]
 name = "mlx-lm"
 version = "0.31.3"
-source = { git = "https://github.com/sabur/mlx-lm?branch=v4-prefill-adaptive-clear#5de07d553a7fe4dfc8ef2da1d42fc38958ae41bd" }
+source = { git = "https://github.com/sabur/mlx-lm?branch=ink%2Fcache-opt-next#3746c49172a1e48183027b02a206c421c63e4364" }
 dependencies = [
     { name = "jinja2" },
     { name = "mlx", marker = "sys_platform != 'linux' or (extra == 'extra-3-exo-mlx-cpu' and extra == 'extra-3-exo-mlx-cuda12') or (extra == 'extra-3-exo-mlx-cpu' and extra == 'extra-3-exo-mlx-cuda13') or (extra == 'extra-3-exo-mlx-cpu' and extra == 'extra-3-exo-mlx-none') or (extra == 'extra-3-exo-mlx-cuda12' and extra == 'extra-3-exo-mlx-cuda13') or (extra == 'extra-3-exo-mlx-cuda12' and extra == 'extra-3-exo-mlx-none') or (extra == 'extra-3-exo-mlx-cuda13' and extra == 'extra-3-exo-mlx-none')" },
